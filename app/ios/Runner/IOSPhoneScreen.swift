@@ -317,15 +317,6 @@ final class IOSPhoneScreen {
         if observation.sensitive || value.maskDots || Self.sensitiveText(value.texts) {
           throw IOSPhoneScreenError.sensitive
         }
-      } else if Self.productionSensitiveInput(
-        observationTexts: observation.texts, observationPixels: observation.pixels,
-        observationWidth: observation.width, observationHeight: observation.height,
-        observationSensitive: observation.sensitive,
-        freshTexts: value.texts, freshPixels: value.pixels,
-        freshWidth: value.width, freshHeight: value.height,
-        freshMaskDots: value.maskDots, target: target
-      ) {
-        throw IOSPhoneScreenError.sensitive
       }
     }
     // The comparison is a RESULT, not a gate. `strict` exists only for the
