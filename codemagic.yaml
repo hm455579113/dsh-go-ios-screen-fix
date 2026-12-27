@@ -1,0 +1,80 @@
+workflows:
+  ios-unsigned:
+    name: DSH Go - unsigned iOS IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: 26.6
+    scripts:
+      - name: Prepare pinned engine toolchain and archive unsigned IPA
+        script: |
+          set -euo pipefail
+          REPO="$PWD"
+          export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
+          export DSH_IOS_ENGINE_WORK="$HOME/engine-work"
+          export RUNNER_TEMP="$HOME/runner-temp"
+          export FLUTTER_VERSION=3.47.7
+          export FLUTTER_SHA256=dd9da574c3168460550117eb0e8dd0313ae934fabf64a82a6d557fff5fd1422e
+          mkdir -p "$RUNNER_TEMP"
+
+          echo "== runner =="
+          date -u
+          uname -m
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          python3 --version
+
+          echo "== pinned runtime, NodeMobile and addon inputs =="
+          bash tooling/ios/prepare-engine.sh
+
+          echo "== iSH build tools =="
+          brew install llvm lld
+          python3 -m venv "$HOME/ish-tools"
+          "$HOME/ish-tools/bin/pip" install --disable-pip-version-check meson==1.7.2 ninja==1.11.1.4
+          export PATH="$(brew --prefix lld)/bin:$(brew --prefix llvm)/bin:$HOME/ish-tools/bin:$PATH"
+          ld.lld --version
+
+          echo "== iSH device frameworks (archive-only skips the simulator build) =="
+          bash tooling/ios/build-guest-addon.sh iphoneos app/ios/Engine/build/iphoneos/guest
+          for name in DshGuest DshGuestBridge; do
+            binary="app/ios/Engine/build/iphoneos/guest/$name.framework/$name"
+            file "$binary"
+            xcrun lipo "$binary" -verify_arch arm64
+            install_name="$(xcrun otool -D "$binary" | tail -n 1)"
+            test "$install_name" = "@rpath/$name.framework/$name"
+          done
+          xcrun nm -gU app/ios/Engine/build/iphoneos/guest/DshGuestBridge.framework/DshGuestBridge | grep 'napi_register_module_v1$'
+
+          echo "== pinned Flutter SDK =="
+          archive="flutter_macos_arm64_${FLUTTER_VERSION}-stable.zip"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$archive" \
+            "https://storage.googleapis.com/flutter_infra_release/releases/stable/macos/$archive"
+          echo "$FLUTTER_SHA256  $RUNNER_TEMP/$archive" | shasum -a 256 -c -
+          mkdir -p "$HOME/flutter-sdk"
+          rm -rf "$HOME/flutter-sdk/flutter"
+          unzip -q "$RUNNER_TEMP/$archive" -x 'flutter/bin/cache/artifacts/engine/android-*/*' -d "$HOME/flutter-sdk"
+          export PATH="$HOME/flutter-sdk/flutter/bin:$PATH"
+          flutter --version
+
+          echo "== localization and dependencies =="
+          cd "$REPO"
+          python3 app/tool/l10n_merge.py --no-gen
+          cd app
+          flutter pub get --enforce-lockfile
+          flutter gen-l10n
+
+          echo "== Release archive, unsigned; verify embedded engine and package IPA =="
+          cd "$REPO"
+          bash tooling/ios/check-archive.sh
+
+          mkdir -p "$REPO/build/codemagic"
+          cp "$RUNNER_TEMP/DSH-Go-unsigned.ipa" "$REPO/build/codemagic/DSH-Go-unsigned.ipa"
+          cd "$REPO/build/codemagic"
+          shasum -a 256 DSH-Go-unsigned.ipa > DSH-Go-unsigned.ipa.sha256
+          cat DSH-Go-unsigned.ipa.sha256
+          du -h DSH-Go-unsigned.ipa
+          date -u
+    artifacts:
+      - build/codemagic/DSH-Go-unsigned.ipa
+      - build/codemagic/DSH-Go-unsigned.ipa.sha256

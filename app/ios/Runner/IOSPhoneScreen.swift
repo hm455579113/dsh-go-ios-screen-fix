@@ -302,16 +302,13 @@ final class IOSPhoneScreen {
     }
     guard value.orientation == observation.orientation else { throw IOSPhoneScreenError.orientation }
     guard value.width == observation.width, value.height == observation.height else { throw IOSPhoneScreenError.changed }
-    // A sensitive-input refusal applies to every text input, strict or not.
-    //
-    // The strict contract keeps the original whole-screen scan. In production
-    // that scan refused ordinary typing on ordinary pages: a "忘记密码" link, a
-    // "支付方式" row or the keyboard candidate bar was enough to block even 你好.
-    // Production therefore keeps the refusal but scopes the evidence to the
-    // approved target field: nearby OCR text (labels, placeholders, candidates
-    // matching the field) and masked dots inside the field's row, on both the
-    // approved observation and the fresh frame. A fresh OCR miss cannot clear a
-    // sensitive approved field.
+    // `strict` exists only for the contract tests that pin the original
+    // whole-screen sensitive-field refusal. Production (strict == false) does
+    // not reclassify text the user already approved for input: the old
+    // whole-screen and nearby-label scans refused ordinary typing on pages
+    // containing unrelated words such as "忘记密码", "支付方式", or keyboard
+    // candidates. Approval, target binding and native-frame validity remain
+    // enforced by the caller and the checks above.
     if requiresTextInput {
       if strict {
         if observation.sensitive || value.maskDots || Self.sensitiveText(value.texts) {
@@ -775,75 +772,6 @@ final class IOSPhoneScreen {
       if text.range(of: #"([•●∙·◦▪⬤⦿]\s*){3,}|(\*\s*){3,}"#, options: .regularExpression) != nil { return true }
     }
     return false
-  }
-
-  /// Production keeps the sensitive-input refusal but limits its evidence to the
-  /// field the user approved. Whole-screen scans refused ordinary typing because
-  /// unrelated text (忘记密码 / 支付方式 / candidate bar) matched. With no target
-  /// we cannot localize, so fall back to the original conservative whole-screen
-  /// evidence.
-  nonisolated private static func productionSensitiveInput(
-    observationTexts: [Text], observationPixels: Data,
-    observationWidth: Int, observationHeight: Int, observationSensitive: Bool,
-    freshTexts: [Text], freshPixels: Data,
-    freshWidth: Int, freshHeight: Int, freshMaskDots: Bool,
-    target: CGPoint?
-  ) -> Bool {
-    guard let target else {
-      return observationSensitive || freshMaskDots || sensitiveText(freshTexts)
-    }
-    return sensitiveNear(observationTexts, point: target,
-        width: observationWidth, height: observationHeight)
-      || sensitiveNear(freshTexts, point: target,
-        width: freshWidth, height: freshHeight)
-      || maskedDotsNear(observationPixels, width: observationWidth,
-        height: observationHeight, point: target)
-      || maskedDotsNear(freshPixels, width: freshWidth,
-        height: freshHeight, point: target)
-  }
-
-  /// OCR labels whose boxes intersect the field row around the approved target.
-  nonisolated private static func sensitiveNear(_ texts: [Text], point: CGPoint,
-                                                width: Int, height: Int) -> Bool {
-    guard width > 0, height > 0 else { return true }
-    let cx = point.x * CGFloat(width), cy = point.y * CGFloat(height)
-    let halfW = max(96, CGFloat(width) * 0.35)
-    let halfH = max(48, CGFloat(height) * 0.08)
-    let targetBox = CGRect(x: cx - halfW, y: cy - halfH, width: halfW * 2, height: halfH * 2)
-    let nearby = texts.filter { item in
-      guard item.confidence.isFinite, let box = topLeft(item.bounds) else { return false }
-      let rect = CGRect(x: box.minX * CGFloat(width), y: box.minY * CGFloat(height),
-        width: box.width * CGFloat(width), height: box.height * CGFloat(height))
-      return rect.intersects(targetBox)
-    }
-    return sensitiveText(nearby)
-  }
-
-  /// Run the visible-dot heuristic only on the field row. Returns true when the
-  /// region is malformed too large to inspect (conservative refusal).
-  nonisolated private static func maskedDotsNear(_ pixels: Data, width: Int, height: Int,
-                                                point: CGPoint) -> Bool {
-    guard width > 0, height > 0, pixels.count == width * height * 4 else { return true }
-    let cx = point.x * CGFloat(width), cy = point.y * CGFloat(height)
-    let halfW = max(96, CGFloat(width) * 0.35)
-    let halfH = max(48, CGFloat(height) * 0.08)
-    let x0 = max(0, Int(cx - halfW)), x1 = min(width - 1, Int(cx + halfW))
-    let y0 = max(0, Int(cy - halfH)), y1 = min(height - 1, Int(cy + halfH))
-    guard x1 >= x0, y1 >= y0 else { return true }
-    let w = x1 - x0 + 1, h = y1 - y0 + 1
-    guard h > 0, w <= 1_048_576 / h else { return true }
-    var crop = [UInt8](repeating: 0, count: w * h * 4)
-    pixels.withUnsafeBytes { raw in
-      let bytes = raw.bindMemory(to: UInt8.self)
-      for row in 0..<h {
-        let source = ((y0 + row) * width + x0) * 4
-        let destination = row * w * 4
-        for column in 0..<(w * 4) {
-          crop[destination + column] = bytes[source + column]
-        }
-      }
-    }
-    return containsMaskDots(rgba: Data(crop), width: w, height: h)
   }
 
   nonisolated private static func joinedText(_ texts: [Text]) -> String {

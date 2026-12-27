@@ -696,27 +696,26 @@ final class IOSPhoneScreenTests: XCTestCase {
     }
   }
 
-  func testProductionSensitiveFieldStillRefusesDespiteFreshOcrMiss() async throws {
+  func testProductionTypingAllowsFreshOcrMissOnSensitiveField() async throws {
     let scripted = ScriptedRecognition([[text("Password")], []])
     let screen = IOSPhoneScreen(recognize: { scripted.next($0) })
     let image = try picture()
     let output = try await screen.observe(reply: reply(image), binding: binding,
       image: false, detail: false, current: { true })
-    await expect(.sensitive) {
-      _ = try await screen.revalidate(screen: output.screen, binding: self.binding,
-        fresh: self.reply(image), requiresTextInput: true,
-        target: CGPoint(x: 0.2, y: 0.25), strict: false, current: { true })
-    }
+    // Production no longer revives a refused sensitive-field observation.
+    // The caller's approval is the authority; strict admission remains covered
+    // by the tests above.
+    _ = try await screen.revalidate(screen: output.screen, binding: self.binding,
+      fresh: self.reply(image), requiresTextInput: true,
+      target: CGPoint(x: 0.2, y: 0.25), strict: false, current: { true })
   }
 
-  func testProductionSensitiveLabelNearTargetRefusesTyping() async throws {
+  func testProductionSensitiveLabelNearTargetDoesNotReviveRefusal() async throws {
     let label = text("Search articles")
     let near = text("密码")
     let image = try picture(width: 400, height: 300)
-    await expect(.sensitive) {
-      _ = try await self.compare(image, image, oldTexts: [label, near], newTexts: [label, near],
-        input: true, target: CGPoint(x: 0.2, y: 0.25), strict: false)
-    }
+    _ = try await self.compare(image, image, oldTexts: [label, near], newTexts: [label, near],
+      input: true, target: CGPoint(x: 0.2, y: 0.25), strict: false)
   }
 
   func testProductionSensitiveWordElsewhereDoesNotBlockOrdinaryTyping() async throws {
