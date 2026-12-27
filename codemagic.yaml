@@ -67,6 +67,18 @@ workflows:
           export PATH="$HOME/flutter-sdk/flutter/bin:$PATH"
           flutter --version
 
+          echo "== pinned Rust toolchain for the phone native owner =="
+          export CARGO_HOME="$HOME/.cargo"
+          export RUSTUP_HOME="$HOME/.rustup"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+            https://sh.rustup.rs -o "$RUNNER_TEMP/rustup-init.sh"
+          sh "$RUNNER_TEMP/rustup-init.sh" -y --no-modify-path \
+            --profile minimal --default-toolchain 1.99.1
+          export PATH="$CARGO_HOME/bin:$PATH"
+          rustup --version
+          rustc --version
+          cargo --version
+
           echo "== localization and dependencies =="
           cd "$REPO"
           python3 app/tool/l10n_merge.py --no-gen
