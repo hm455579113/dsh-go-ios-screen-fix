@@ -18,7 +18,9 @@ workflows:
         script: |
           set -euo pipefail
           REPO="$PWD"
-          export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
+          export DEVELOPER_DIR="$(xcode-select -p)"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR"
+          xcodebuild -version
           export DSH_IOS_ENGINE_WORK="$HOME/engine-work"
           export RUNNER_TEMP="$HOME/runner-temp"
           export FLUTTER_VERSION=3.47.7
