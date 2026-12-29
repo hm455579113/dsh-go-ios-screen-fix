@@ -366,6 +366,13 @@ class RemoteConnectionController extends AsyncNotifier<HostConnection?> {
     final link = ref.read(hostLinkProvider(host));
     if (link == null) return;
     final phase = link.status.phase;
+    // Keep the RelayHostLink alive so its recovery-capable backend can drop
+    // a stale/terminal client and forget "direct recently failed" hints.
+    // Invalidating the provider here would silently reuse that backend state.
+    if (link is RelayHostLink && host.kind == HostKind.relay && (phase == HostLinkPhase.failed || state.hasError)) {
+      link.retry();
+      return;
+    }
     // A link still retrying on its own just skips its wait.
     if (phase != HostLinkPhase.reconnecting && (phase == HostLinkPhase.failed || state.hasError)) {
       ref.invalidateSelf();
