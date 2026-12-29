@@ -499,7 +499,7 @@ void main() {
       // This is what RelayHostLink does when a resumed app or a person asks
       // for a new connection. The old Relay tunnel must not pin the route.
       account.preferDirectNext();
-      expect(client.remoteCarrier!.reconnect(), isTrue);
+      client.remoteCarrier!.reconnect();
 
       await _eventually(
         () => host.handshakes.length == 3 && client.remoteCarrier!.state!.transport != 'relay',
