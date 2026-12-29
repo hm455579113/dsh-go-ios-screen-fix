@@ -102,9 +102,11 @@ workflows:
           cd "$REPO"
           bash tooling/ios/check-archive.sh
 
-          mkdir -p "$REPO/build/codemagic"
-          cp "$RUNNER_TEMP/DSH-Go-unsigned.ipa" "$REPO/build/codemagic/DSH-Go-unsigned.ipa"
-          cd "$REPO/build/codemagic"
+          # Codemagic collects workflow artifacts from the checked-out build
+          # directory ($SCRIPT_REPO), not from the nested official source clone.
+          mkdir -p "$SCRIPT_REPO/build/codemagic"
+          cp "$RUNNER_TEMP/DSH-Go-unsigned.ipa" "$SCRIPT_REPO/build/codemagic/DSH-Go-unsigned.ipa"
+          cd "$SCRIPT_REPO/build/codemagic"
           shasum -a 256 DSH-Go-unsigned.ipa > DSH-Go-unsigned.ipa.sha256
           cat DSH-Go-unsigned.ipa.sha256
           du -h DSH-Go-unsigned.ipa
