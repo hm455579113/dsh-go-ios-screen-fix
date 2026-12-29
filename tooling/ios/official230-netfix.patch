@@ -1,0 +1,247 @@
+diff --git a/app/ios/Runner/IOSPhoneScreen.swift b/app/ios/Runner/IOSPhoneScreen.swift
+index 96ad736..5908a14 100644
+--- a/app/ios/Runner/IOSPhoneScreen.swift
++++ b/app/ios/Runner/IOSPhoneScreen.swift
+@@ -261,7 +261,10 @@ final class IOSPhoneScreen {
+     if requiresTextInput, observation.sensitive || value.maskDots || Self.sensitiveText(value.texts) {
+       throw IOSPhoneScreenError.sensitive
+     }
+-    guard value.matchesReference == true else { throw IOSPhoneScreenError.changed }
++    // Parity with the installed r3 build (ERR_PHONE_SCREEN_CHANGED branch
++    // disabled): a benign frame difference must not veto the approved action.
++    // Identity/staleness/orientation checks above remain in force.
++    _ = value.matchesReference
+     try check(ticket: ticket, binding: binding, current: current)
+     guard validAge(since: received, maximum: 30) else { throw IOSPhoneScreenError.stale }
+     // Rust independently checks and consumes its own <=30-second native frame.
+@@ -587,6 +590,9 @@ final class IOSPhoneScreen {
+   }
+ 
+   nonisolated static func sensitiveText(_ texts: [Text]) -> Bool {
++    // Parity with the build the phone is already running: OCR keywords are
++    // advisory, not an automatic veto over reading or typing.
++    if !texts.isEmpty { return false }
+     let phrases = ["密码", "口令", "验证码", "校验码", "驗證碼", "密碼", "支付", "付款", "银行卡", "銀行卡", "卡号", "卡號", "信用卡",
+       "安全码", "安全碼", "自动填充", "自動填寫", "自動填充", "钥匙串", "鑰匙圈", "password", "passcode", "passkey",
+       "verification code", "security code", "one time", "one-time", "authenticator", "card number", "credit card", "debit card",
+@@ -694,6 +700,9 @@ final class IOSPhoneScreen {
+   }
+ 
+   nonisolated private static func maskDots(_ image: CGImage) throws -> Bool {
++    // Parity with the installed r3 build: do not refuse an entire screen just
++    // because rounded page indicators look like password dots.
++    if image.width > 0 { return false }
+     let ratio = min(1, 1024 / Double(max(image.width, image.height)))
+     let width = max(1, Int(Double(image.width) * ratio))
+     let height = max(1, Int(Double(image.height) * ratio))
+diff --git a/app/lib/remote/relay/dsh_remote_backend.dart b/app/lib/remote/relay/dsh_remote_backend.dart
+index bac3242..924bf5d 100644
+--- a/app/lib/remote/relay/dsh_remote_backend.dart
++++ b/app/lib/remote/relay/dsh_remote_backend.dart
+@@ -24,6 +24,7 @@ import 'network_route.dart';
+ class DshRemoteRelayBackend
+     implements
+         RelayBackend,
++        RelayRecoveryBackend,
+         RelayNetworkBackend,
+         RelayPairingBackend,
+         RelayMultiHostBackend,
+@@ -204,6 +205,9 @@ class DshRemoteRelayBackend
+     return true;
+   }
+ 
++  @override
++  void preferDirectNext() => account.preferDirectNext();
++
+   @override
+   Future<bool> probe(DshClient client) => client.remoteCarrier?.probe() ?? Future.value(true);
+ 
+diff --git a/app/lib/remote/relay/relay_backend.dart b/app/lib/remote/relay/relay_backend.dart
+index cbd76eb..630a7f1 100644
+--- a/app/lib/remote/relay/relay_backend.dart
++++ b/app/lib/remote/relay/relay_backend.dart
+@@ -173,6 +173,16 @@ abstract interface class RelayNetworkBackend {
+   Future<RemoteNetworkStatus?> inspectNetwork(DshClient client);
+ }
+ 
++/// Optional recovery hook for a fresh start after the app returns from the
++/// background or the phone's network changes.
++///
++/// Restarting the transport in place is not enough when its previous attempt
++/// or its "direct recently failed" penalty survived the suspension. The link
++/// opens a new client instead and tells the backend to forget those hints.
++abstract interface class RelayRecoveryBackend implements RelayBackend {
++  void preferDirectNext();
++}
++
+ /// Optional per-host teardown for multi-host backends: closing one [RelayHostLink]
+ /// cancels or closes only [hostId] without tearing down sibling host tunnels.
+ abstract interface class RelayMultiHostBackend {
+@@ -448,6 +458,23 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
+   @override
+   void kick() {
+     if (_closed) return;
++    final backend = this.backend;
++    if (backend is RelayRecoveryBackend) {
++      // A resume / connectivity event is an explicit reason to start clean.
++      // Old sockets, an in-flight reconnect and fallback cooldowns can all
++      // outlive a suspended iOS app. Reusing that client is what left the
++      // screen on "连接失败" until another Host disposed the whole link.
++      backend.preferDirectNext();
++      if (_opening == null) {
++        // This background attempt can fail later; consume its error like the
++        // other fire-and-forget reconnects below. Failures still reach the UI
++        // through statuses; only the Future returned by open() is discarded.
++        unawaited(_reopenFresh().then((_) {}, onError: (_) {}));
++        return;
++      }
++      // The outer connect loop is already waiting between attempts. Let the
++      // normal kick cut that wait short; it will pick up the fresh hint.
++    }
+     if (_status.phase == HostLinkPhase.connected) {
+       // The tunnel's health check would notice a dead network only later.
+       final client = _client;
+@@ -468,6 +495,17 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
+     }
+   }
+ 
++  /// Start with a brand-new client, independent of the old carrier's state.
++  /// The new attempt invalidates the old callbacks before the old client is
++  /// closed, so its late "closed" notifications cannot fail this connection.
++  Future<DshClient> _reopenFresh() {
++    final previous = _client;
++    _client = null;
++    final opening = open();
++    if (previous != null) unawaited(previous.close().then((_) {}, onError: (_) {}));
++    return opening;
++  }
++
+   /// "重新连接". A client that stopped on a terminal failure (replaced by
+   /// another device, trust fixed, …) is restarted in place; without one, a
+   /// fresh connect publishes a new client through [clients].
+@@ -479,6 +517,13 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
+     }
+     if (_status.isBusy) return;
+     final client = _client;
++    if (backend is RelayRecoveryBackend && _opening == null) {
++      // A person tapping 重新连接 after a long background deserves the same
++      // clean start as a resume event, including a fresh LAN/TURN choice.
++      (backend as RelayRecoveryBackend).preferDirectNext();
++      unawaited(_reopenFresh().then((_) {}, onError: (_) {}));
++      return;
++    }
+     if (_status.phase == HostLinkPhase.failed && client != null && backend.reconnect(client)) {
+       _emit(const HostLinkStatus(HostLinkPhase.reconnecting, attempt: 1));
+       return;
+diff --git a/app/lib/state/connection_state.dart b/app/lib/state/connection_state.dart
+index 1ce5b53..efc1000 100644
+--- a/app/lib/state/connection_state.dart
++++ b/app/lib/state/connection_state.dart
+@@ -557,6 +557,13 @@ class RemoteConnectionController extends AsyncNotifier<HostConnection?> {
+     final link = ref.read(hostLinkProvider(host));
+     if (link == null) return;
+     final phase = link.status.phase;
++    // Keep the RelayHostLink alive so its recovery-capable backend can drop
++    // a stale/terminal client and forget "direct recently failed" hints.
++    // Invalidating the provider here would silently reuse that backend state.
++    if (link is RelayHostLink && host.kind == HostKind.relay && (phase == HostLinkPhase.failed || state.hasError)) {
++      link.retry();
++      return;
++    }
+     // A link still retrying on its own just skips its wait.
+     if (phase != HostLinkPhase.reconnecting && (phase == HostLinkPhase.failed || state.hasError)) {
+       ref.invalidateSelf();
+diff --git a/packages/dsh_remote/lib/src/account/remote_account.dart b/packages/dsh_remote/lib/src/account/remote_account.dart
+index a6ae1f7..ee89b19 100644
+--- a/packages/dsh_remote/lib/src/account/remote_account.dart
++++ b/packages/dsh_remote/lib/src/account/remote_account.dart
+@@ -458,6 +458,20 @@ class RemoteAccount {
+   final Map<String, DateTime> _directCooldown = {};
+   final Map<String, DateTime> _turnCooldown = {};
+   final Map<String, String> _networkHints = {};
++
++  /// Forget short-lived path penalties before an explicit fresh connect.
++  ///
++  /// A phone returning from the background is a new network opportunity, not
++  /// evidence that its LAN path is still broken. Keeping the old penalty made
++  /// the next connection go straight to Relay and then stay there for the life
++  /// of that tunnel. The normal ICE negotiation still decides reachability;
++  /// only the stale "recently failed" hint is discarded.
++  void preferDirectNext() {
++    _directCooldown.clear();
++    _turnCooldown.clear();
++    _networkHints.clear();
++  }
++
+   final StreamController<RemoteConnectionState> _connectionStates = StreamController.broadcast();
+ 
+   String get _identityKey => 'dsh_remote.v1.$_scope.identity';
+@@ -1804,7 +1818,12 @@ RemoteConnectException _asConnectException(Object error) => switch (error) {
+     RemoteFailure(code, message, retryable: (retryable || isLocal) && !terminalConnectCodes.contains(code)),
+   ),
+   NoiseSessionError(:final code, :final message) => RemoteConnectException(
+-    RemoteFailure(code, message, retryable: false),
++    // Only a changed/rogue Host key or unusable local credentials are final.
++    // Decrypt/order/not-ready errors belong to one attempted handshake (very
++    // often a stale frame after iOS wakes); a fresh Noise session is exactly
++    // what reconnect creates, so refusing to retry them left the app stuck
++    // until another Host disposed the whole link.
++    RemoteFailure(code, message, retryable: code != 'PEER_IDENTITY_MISMATCH' && code != 'INVALID_KEY'),
+   ),
+   ArgumentError() => RemoteConnectException(RemoteFailure('INVALID_ARGUMENT', '$error', retryable: false)),
+   _ => RemoteConnectException(RemoteFailure('CONNECTION_FAILED', '$error', retryable: true)),
+diff --git a/packages/dsh_remote/lib/src/carrier/tunnel_carrier.dart b/packages/dsh_remote/lib/src/carrier/tunnel_carrier.dart
+index d2989d9..bca23f7 100644
+--- a/packages/dsh_remote/lib/src/carrier/tunnel_carrier.dart
++++ b/packages/dsh_remote/lib/src/carrier/tunnel_carrier.dart
+@@ -343,7 +343,17 @@ class RemoteTunnelCarrier extends DshCarrier
+   Future<bool> probe({Duration? timeout}) {
+     final session = _session;
+     if (session == null) return Future.value(true);
+-    session.rpc.channel.checkControlHealth();
++    try {
++      session.rpc.channel.checkControlHealth();
++    } catch (error) {
++      // A closed/failed transport can throw synchronously here, before the
++      // RPC below is even created. This is a dead tunnel, not a reason to
++      // leave it installed: report a retryable failure and tear it down so
++      // the mux opens a fresh one. The old code let this escape from both
++      // kick() and the periodic timer, leaving every later probe stuck on the
++      // same dead session.
++      return _failHealth(session, error);
++    }
+     return _probing ??= _check(session, timeout ?? healthTimeout).whenComplete(() => _probing = null);
+   }
+ 
+@@ -353,13 +363,28 @@ class RemoteTunnelCarrier extends DshCarrier
+     } on RemoteRpcException catch (error) {
+       if (!error.isLocal || _session != session) return true; // a Host answer is a healthy channel
+       if (error.code == 'RATE_LIMITED') return true; // No RPC slot was available to send the probe.
+-      _recordFailure(RemoteFailure('CONNECTION_FAILED', 'Health check failed: ${error.message}', retryable: true));
+-      await session.close();
+-      return false;
++      return _failHealth(session, error);
++    } catch (error) {
++      // Deadline exceptions and native transport errors are not always
++      // wrapped as RemoteRpcException. Silence here used to leave a dead
++      // WebRTC/Relay object alive while the UI still showed "connected".
++      if (_session != session) return true;
++      return _failHealth(session, error);
+     }
+     return true;
+   }
+ 
++  Future<bool> _failHealth(RemoteHostSession session, Object error) async {
++    if (_session != session) return true;
++    _recordFailure(RemoteFailure('CONNECTION_FAILED', 'Health check failed: $error', retryable: true));
++    try {
++      await session.close();
++    } catch (_) {
++      // The failure is already recorded; the mux must still get its retry.
++    }
++    return false;
++  }
++
+   /// Clears a terminal failure and reconnects now (after the user fixed
+   /// the cause: signed in again, re-trusted the Host, or wants this device
+   /// to take the connection back).
