@@ -440,7 +440,10 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
       // screen on "连接失败" until another Host disposed the whole link.
       backend.preferDirectNext();
       if (_opening == null) {
-        _reopenFresh();
+        // This background attempt can fail later; consume its error like the
+        // other fire-and-forget reconnects below. Failures still reach the UI
+        // through statuses; only the Future returned by open() is discarded.
+        unawaited(_reopenFresh().then((_) {}, onError: (_) {}));
         return;
       }
       // The outer connect loop is already waiting between attempts. Let the
