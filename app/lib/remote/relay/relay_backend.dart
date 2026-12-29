@@ -175,7 +175,7 @@ abstract interface class RelayNetworkBackend {
 /// Restarting the transport in place is not enough when its previous attempt
 /// or its "direct recently failed" penalty survived the suspension. The link
 /// opens a new client instead and tells the backend to forget those hints.
-abstract interface class RelayRecoveryBackend {
+abstract interface class RelayRecoveryBackend implements RelayBackend {
   void preferDirectNext();
 }
 
