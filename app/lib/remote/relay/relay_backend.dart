@@ -169,6 +169,16 @@ abstract interface class RelayNetworkBackend {
   Future<RemoteNetworkStatus?> inspectNetwork(DshClient client);
 }
 
+/// Optional recovery hook for a fresh start after the app returns from the
+/// background or the phone's network changes.
+///
+/// Restarting the transport in place is not enough when its previous attempt
+/// or its "direct recently failed" penalty survived the suspension. The link
+/// opens a new client instead and tells the backend to forget those hints.
+abstract interface class RelayRecoveryBackend {
+  void preferDirectNext();
+}
+
 /// The relay turned off: nothing to sign in to or connect to.
 class UnavailableRelayBackend implements RelayBackend {
   const UnavailableRelayBackend();
@@ -422,6 +432,20 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
   @override
   void kick() {
     if (_closed) return;
+    final backend = this.backend;
+    if (backend is RelayRecoveryBackend) {
+      // A resume / connectivity event is an explicit reason to start clean.
+      // Old sockets, an in-flight reconnect and fallback cooldowns can all
+      // outlive a suspended iOS app. Reusing that client is what left the
+      // screen on "连接失败" until another Host disposed the whole link.
+      backend.preferDirectNext();
+      if (_opening == null) {
+        _reopenFresh();
+        return;
+      }
+      // The outer connect loop is already waiting between attempts. Let the
+      // normal kick cut that wait short; it will pick up the fresh hint.
+    }
     if (_status.phase == HostLinkPhase.connected) {
       // The tunnel's health check would notice a dead network only later.
       final client = _client;
@@ -442,6 +466,17 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
     }
   }
 
+  /// Start with a brand-new client, independent of the old carrier's state.
+  /// The new attempt invalidates the old callbacks before the old client is
+  /// closed, so its late "closed" notifications cannot fail this connection.
+  Future<DshClient> _reopenFresh() {
+    final previous = _client;
+    _client = null;
+    final opening = open();
+    if (previous != null) unawaited(previous.close().then((_) {}, onError: (_) {}));
+    return opening;
+  }
+
   /// "重新连接". A client that stopped on a terminal failure (replaced by
   /// another device, trust fixed, …) is restarted in place; without one, a
   /// fresh connect publishes a new client through [clients].
@@ -453,6 +488,13 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
     }
     if (_status.isBusy) return;
     final client = _client;
+    if (backend is RelayRecoveryBackend && _opening == null) {
+      // A person tapping 重新连接 after a long background deserves the same
+      // clean start as a resume event, including a fresh LAN/TURN choice.
+      (backend as RelayRecoveryBackend).preferDirectNext();
+      unawaited(_reopenFresh().then((_) {}, onError: (_) {}));
+      return;
+    }
     if (_status.phase == HostLinkPhase.failed && client != null && backend.reconnect(client)) {
       _emit(const HostLinkStatus(HostLinkPhase.reconnecting, attempt: 1));
       return;

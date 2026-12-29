@@ -27,6 +27,15 @@ class _StatefulRelay extends FakeRelayBackend {
   }
 }
 
+/// A backend with the real adapter's fresh-start capability. The legacy fake
+/// above deliberately omits it, so in-place retry compatibility stays covered.
+class _RecoverableRelay extends _StatefulRelay implements RelayRecoveryBackend {
+  int preferDirectCalls = 0;
+
+  @override
+  void preferDirectNext() => preferDirectCalls++;
+}
+
 void main() {
   group('failure mapping', () {
     HostLinkError map(String code, {bool retryable = false}) =>
@@ -206,6 +215,65 @@ void main() {
       await link.open();
       link.kick();
       expect(relay.probes, 1);
+    });
+
+    group('fresh recovery after resume', () {
+      late _RecoverableRelay recoverable;
+
+      setUp(() {
+        recoverable = _RecoverableRelay();
+        link = RelayHostLink(
+          backend: recoverable,
+          hostId: 'mac',
+          resolveHost: () async => sampleRelayHosts.first,
+          backoff: Backoff(initial: const Duration(milliseconds: 5), maxAttempts: 2),
+        );
+      });
+
+      test('a connected kick drops the old client, clears path penalties and reconnects', () async {
+        final first = await link.open();
+        final published = link.clients.first.timeout(const Duration(seconds: 5));
+
+        link.kick();
+        final second = await published;
+
+        expect(second, isNot(same(first)));
+        expect(link.currentClient, same(second));
+        expect(link.status.isConnected, isTrue);
+        expect(recoverable.preferDirectCalls, 1);
+        expect(recoverable.connects, 2);
+        expect(recoverable.closedClients, contains(first));
+      });
+
+      test('a terminal failure is not sticky when the user returns to the app', () async {
+        final first = await link.open();
+        recoverable.onState!(RelayConnectionState.failed, const HostLinkError(HostLinkErrorKind.other, '旧连接停止'));
+        expect(link.status.phase, HostLinkPhase.failed);
+        final published = link.clients.first.timeout(const Duration(seconds: 5));
+
+        link.kick();
+        final second = await published;
+
+        expect(second, isNot(same(first)));
+        expect(link.status.isConnected, isTrue);
+        expect(recoverable.preferDirectCalls, 1);
+        expect(recoverable.connects, 2);
+      });
+
+      test('重新连接 on a failed link also starts clean instead of reusing the failed client', () async {
+        final first = await link.open();
+        recoverable.onState!(RelayConnectionState.failed, const HostLinkError(HostLinkErrorKind.other, '旧连接停止'));
+        final published = link.clients.first.timeout(const Duration(seconds: 5));
+
+        link.retry();
+        final second = await published;
+
+        expect(second, isNot(same(first)));
+        expect(link.status.isConnected, isTrue);
+        expect(recoverable.preferDirectCalls, 1);
+        expect(recoverable.connects, 2);
+        expect(recoverable.reconnected, isEmpty);
+      });
     });
 
     test('a version mismatch fails at once; a network change leaves it, 重试 tries again', () async {

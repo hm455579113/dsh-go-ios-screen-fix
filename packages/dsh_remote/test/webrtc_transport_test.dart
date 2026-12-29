@@ -489,6 +489,31 @@ void main() {
       expect(server.controlRelayFrames, greaterThan(0));
     });
 
+    test('an explicit fresh reconnect forgets the fallback penalty and tries the local path again', () async {
+      final client = await connect();
+      final firstDirect = server.links.values.single.id;
+      host.closeRtc();
+      await _eventually(() => host.handshakes.length == 2 && client.remoteCarrier!.state!.transport == 'relay');
+      final relayConnection = server.links.values.single.id;
+
+      // This is what RelayHostLink does when a resumed app or a person asks
+      // for a new connection. The old Relay tunnel must not pin the route.
+      account.preferDirectNext();
+      expect(client.remoteCarrier!.reconnect(), isTrue);
+
+      await _eventually(
+        () => host.handshakes.length == 3 && client.remoteCarrier!.state!.transport != 'relay',
+      );
+      final recovered = server.links.values.single.id;
+      expect(recovered, isNot(relayConnection));
+      expect(recovered, isNot(firstDirect));
+      expect(host.handshakes.last, recovered);
+      expect(network.clients, hasLength(2));
+      expect(network.clients.first.closed, isTrue);
+      expect(network.clients.last.closed, isFalse);
+      expect(await client.listSessions(), isEmpty);
+    });
+
     test('after an established direct path fails, Relay attach gets a fresh Noise session', () async {
       server.relayAttach = true;
       final client = await connect();

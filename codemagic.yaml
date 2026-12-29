@@ -86,6 +86,13 @@ workflows:
           flutter pub get --enforce-lockfile
           flutter gen-l10n
 
+          echo "== regression tests for resume / LAN recovery =="
+          cd "$REPO/app"
+          flutter test test/remote/relay_backend_test.dart
+          cd "$REPO/packages/dsh_remote"
+          flutter pub get
+          flutter test test/webrtc_transport_test.dart test/reconnect_policy_test.dart
+
           echo "== Release archive, unsigned; verify embedded engine and package IPA =="
           cd "$REPO"
           bash tooling/ios/check-archive.sh

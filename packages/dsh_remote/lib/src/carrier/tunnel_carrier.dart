@@ -403,7 +403,17 @@ class RemoteTunnelCarrier extends DshCarrier implements WorkspaceUploadCarrier {
   Future<bool> probe({Duration? timeout}) {
     final session = _session;
     if (session == null) return Future.value(true);
-    session.rpc.channel.checkControlHealth();
+    try {
+      session.rpc.channel.checkControlHealth();
+    } catch (error) {
+      // A closed/failed transport can throw synchronously here, before the
+      // RPC below is even created. This is a dead tunnel, not a reason to
+      // leave it installed: report a retryable failure and tear it down so
+      // the mux opens a fresh one. The old code let this escape from both
+      // kick() and the periodic timer, leaving every later probe stuck on the
+      // same dead session.
+      return _failHealth(session, error);
+    }
     return _probing ??= _check(session, timeout ?? healthTimeout).whenComplete(() => _probing = null);
   }
 
@@ -412,11 +422,26 @@ class RemoteTunnelCarrier extends DshCarrier implements WorkspaceUploadCarrier {
       await session.rpc.call('harness.transport.describe', const <String, Object?>{}, timeout: timeout);
     } on RemoteRpcException catch (error) {
       if (!error.isLocal || _session != session) return true; // a Host answer is a healthy channel
-      _recordFailure(RemoteFailure('CONNECTION_FAILED', 'Health check failed: ${error.message}', retryable: true));
-      await session.close();
-      return false;
+      return _failHealth(session, error);
+    } catch (error) {
+      // Deadline exceptions and native transport errors are not always
+      // wrapped as RemoteRpcException. Silence here used to leave a dead
+      // WebRTC/Relay object alive while the UI still showed "connected".
+      if (_session != session) return true;
+      return _failHealth(session, error);
     }
     return true;
+  }
+
+  Future<bool> _failHealth(RemoteHostSession session, Object error) async {
+    if (_session != session) return true;
+    _recordFailure(RemoteFailure('CONNECTION_FAILED', 'Health check failed: $error', retryable: true));
+    try {
+      await session.close();
+    } catch (_) {
+      // The failure is already recorded; the mux must still get its retry.
+    }
+    return false;
   }
 
   /// Clears a terminal failure and reconnects now (after the user fixed

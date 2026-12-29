@@ -450,6 +450,19 @@ class RemoteAccount {
   final Map<String, DateTime> _directCooldown = {};
   final Map<String, DateTime> _turnCooldown = {};
   final Map<String, String> _networkHints = {};
+
+  /// Forget short-lived path penalties before an explicit fresh connect.
+  ///
+  /// A phone returning from the background is a new network opportunity, not
+  /// evidence that its LAN path is still broken. Keeping the old penalty made
+  /// the next connection go straight to Relay and then stay there for the life
+  /// of that tunnel. The normal ICE negotiation still decides reachability;
+  /// only the stale "recently failed" hint is discarded.
+  void preferDirectNext() {
+    _directCooldown.clear();
+    _turnCooldown.clear();
+    _networkHints.clear();
+  }
   final StreamController<RemoteConnectionState> _connectionStates = StreamController.broadcast();
 
   String get _identityKey => 'dsh_remote.v1.$_scope.identity';
@@ -1688,7 +1701,12 @@ RemoteConnectException _asConnectException(Object error) => switch (error) {
     RemoteFailure(code, message, retryable: true),
   ),
   NoiseSessionError(:final code, :final message) => RemoteConnectException(
-    RemoteFailure(code, message, retryable: false),
+    // Only a changed/rogue Host key or unusable local credentials are final.
+    // Decrypt/order/not-ready errors belong to one attempted handshake (very
+    // often a stale frame after iOS wakes); a fresh Noise session is exactly
+    // what reconnect creates, so refusing to retry them left the app stuck
+    // until another Host disposed the whole link.
+    RemoteFailure(code, message, retryable: code != 'PEER_IDENTITY_MISMATCH' && code != 'INVALID_KEY'),
   ),
   ArgumentError() => RemoteConnectException(RemoteFailure('INVALID_ARGUMENT', '$error', retryable: false)),
   _ => RemoteConnectException(RemoteFailure('CONNECTION_FAILED', '$error', retryable: true)),
